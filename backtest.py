@@ -1,7 +1,6 @@
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
-from datetime import datetime, time
 
 # Configuration pour afficher les graphiques
 plt.rcParams['figure.figsize'] = [20, 16]
@@ -38,11 +37,18 @@ df = df.sort_values('DATETIME').reset_index(drop=True)
 # Convertir en EST (New York time)
 df['TIME_EST'] = df['DATETIME'] - pd.Timedelta(hours=5)
 
-# Paramètres de la stratégie
-NY_OPEN = time(8, 0)   # 8:00 AM EST
-NY_CLOSE = time(11, 0) # 11:00 AM EST  
-DAY_CLOSE = time(23, 55) # 23:55 EST
-RISK_REWARD_RATIO = 1.5  # RR 1:1.5
+# Indicateurs techniques + filtre de confluence + paramètres de session,
+# partagés avec live_trading.py (voir strategy.py)
+from strategy import (
+    NY_OPEN, NY_CLOSE, DAY_CLOSE, RISK_REWARD_RATIO, MAX_DAILY_TRADES,
+    INDICATORS_ENABLED, MIN_CONFLUENCE_SCORE,
+    add_indicators, calculate_opening_range, evaluate_confluence,
+)
+
+print("\n📐 Calcul des indicateurs (EMA, RSI, MACD, ATR, ADX, Bollinger, Stochastique, VWAP, Volume)...")
+df = add_indicators(df)
+print(f"✅ Indicateurs calculés — filtre de confluence: {MIN_CONFLUENCE_SCORE}/{sum(INDICATORS_ENABLED.values())} requis pour trader")
+
 COMMISSION_PER_TRADE = 0  # Commission pour compte pro
 
 # Prompt pour entrer le capital
@@ -78,35 +84,16 @@ print(f"✅ Risque par trade configuré: {RISK_PERCENT*100}%")
 print(f"💰 Montant risqué par trade: ${ACCOUNT_SIZE * RISK_PERCENT:,.2f}")
 print()
 
-def calculate_opening_range(df_day):
-    """Calcule l'Opening Range pour un jour donné"""
-    if len(df_day) == 0:
-        return None, None, None
-    
-    # Prendre la première bougie M5 après 8:00 EST
-    morning_data = df_day[
-        (df_day['TIME_EST'].dt.time >= NY_OPEN)
-    ].head(1)  # Seulement la première bougie
-    
-    if len(morning_data) == 0:
-        return None, None, None
-    
-    or_high = morning_data['HIGH'].iloc[0]
-    or_low = morning_data['LOW'].iloc[0]
-    or_size = or_high - or_low
-    
-    return or_high, or_low, or_size
-
 def calculate_pnl(trade, exit_price):
     """Calcule le P&L d'un trade"""
     if trade['direction'] == 'BUY':
         pnl = (exit_price - trade['entry_price']) * trade['position_size']
     else:
         pnl = (trade['entry_price'] - exit_price) * trade['position_size']
-    
+
     # Soustraire la commission
     pnl -= COMMISSION_PER_TRADE
-    
+
     return pnl
 
 def backtest_strategy(df):
@@ -115,78 +102,88 @@ def backtest_strategy(df):
     daily_trades_count = 0
     current_date = None
     or_high, or_low, or_size = None, None, None
-    
+
     for i, row in df.iterrows():
         date = row['DATETIME'].date()
         time_est = row['TIME_EST'].time()
-        
+
         # Réinitialiser à minuit
         if current_date != date:
             current_date = date
             daily_trades_count = 0
             or_high, or_low, or_size = None, None, None
-        
+
         # Calculer l'OR seulement si pas encore calculé pour ce jour
         if or_high is None and time_est >= NY_OPEN:
             day_data = df[df['DATETIME'].dt.date == date]
             or_high, or_low, or_size = calculate_opening_range(day_data)
             if or_high is not None:
                 print(f"📅 {date} - OR Calculé: High={or_high:.4f}, Low={or_low:.4f}, Size={or_size:.4f}")
-        
+
         if or_high is None:
             continue
-        
+
         # Vérifier la condition d'entrée (seulement entre 8h et 11h EST)
-        if (current_trade is None and 
-            daily_trades_count < 5 and 
+        if (current_trade is None and
+            daily_trades_count < MAX_DAILY_TRADES and
             NY_OPEN <= time_est <= NY_CLOSE):
-            
-            # BUY Signal - Close au-dessus de l'OR High
+
+            # BUY Signal - Close au-dessus de l'OR High, confirmé par les indicateurs
             if row['CLOSE'] > or_high:
-                entry_price = or_high  # Buy limit au top de l'OR
-                position_size = (ACCOUNT_SIZE * RISK_PERCENT) / (10 * or_size) if or_size > 0 else 0
-                target_price = entry_price + (RISK_REWARD_RATIO * or_size)
-                
-                current_trade = {
-                    'entry_date': row['DATETIME'],
-                    'entry_price': entry_price,
-                    'direction': 'BUY',
-                    'or_high': or_high,
-                    'or_low': or_low,
-                    'or_size': or_size,
-                    'position_size': position_size,
-                    'target_price': target_price,
-                    'risk_amount': ACCOUNT_SIZE * RISK_PERCENT
-                }
-                daily_trades_count += 1
-                print(f"📈 BUY Signal - {row['DATETIME']}, Entry: {entry_price:.4f}, Target: {target_price:.4f}, Size: {position_size:.2f} lots")
-                
-            # SELL Signal - Close en-dessous de l'OR Low  
+                score, max_score, details = evaluate_confluence(row, 'BUY')
+                if score >= MIN_CONFLUENCE_SCORE:
+                    entry_price = or_high  # Buy limit au top de l'OR
+                    position_size = (ACCOUNT_SIZE * RISK_PERCENT) / (10 * or_size) if or_size > 0 else 0
+                    target_price = entry_price + (RISK_REWARD_RATIO * or_size)
+
+                    current_trade = {
+                        'entry_date': row['DATETIME'],
+                        'entry_price': entry_price,
+                        'direction': 'BUY',
+                        'or_high': or_high,
+                        'or_low': or_low,
+                        'or_size': or_size,
+                        'position_size': position_size,
+                        'target_price': target_price,
+                        'risk_amount': ACCOUNT_SIZE * RISK_PERCENT,
+                        'confluence_score': score,
+                        'confluence_max': max_score,
+                    }
+                    daily_trades_count += 1
+                    print(f"📈 BUY Signal - {row['DATETIME']}, Entry: {entry_price:.4f}, Target: {target_price:.4f}, "
+                          f"Size: {position_size:.2f} lots, Confluence: {score}/{max_score}")
+
+            # SELL Signal - Close en-dessous de l'OR Low, confirmé par les indicateurs
             elif row['CLOSE'] < or_low:
-                entry_price = or_low  # Sell limit au bottom de l'OR
-                position_size = (ACCOUNT_SIZE * RISK_PERCENT) / (10 * or_size) if or_size > 0 else 0
-                target_price = entry_price - (RISK_REWARD_RATIO * or_size)
-                
-                current_trade = {
-                    'entry_date': row['DATETIME'],
-                    'entry_price': entry_price,
-                    'direction': 'SELL',
-                    'or_high': or_high,
-                    'or_low': or_low,
-                    'or_size': or_size,
-                    'position_size': position_size,
-                    'target_price': target_price,
-                    'risk_amount': ACCOUNT_SIZE * RISK_PERCENT
-                }
-                daily_trades_count += 1
-                print(f"📉 SELL Signal - {row['DATETIME']}, Entry: {entry_price:.4f}, Target: {target_price:.4f}, Size: {position_size:.2f} lots")
-        
+                score, max_score, details = evaluate_confluence(row, 'SELL')
+                if score >= MIN_CONFLUENCE_SCORE:
+                    entry_price = or_low  # Sell limit au bottom de l'OR
+                    position_size = (ACCOUNT_SIZE * RISK_PERCENT) / (10 * or_size) if or_size > 0 else 0
+                    target_price = entry_price - (RISK_REWARD_RATIO * or_size)
+
+                    current_trade = {
+                        'entry_date': row['DATETIME'],
+                        'entry_price': entry_price,
+                        'direction': 'SELL',
+                        'or_high': or_high,
+                        'or_low': or_low,
+                        'or_size': or_size,
+                        'position_size': position_size,
+                        'target_price': target_price,
+                        'risk_amount': ACCOUNT_SIZE * RISK_PERCENT,
+                        'confluence_score': score,
+                        'confluence_max': max_score,
+                    }
+                    daily_trades_count += 1
+                    print(f"📉 SELL Signal - {row['DATETIME']}, Entry: {entry_price:.4f}, Target: {target_price:.4f}, "
+                          f"Size: {position_size:.2f} lots, Confluence: {score}/{max_score}")
+
         # Gérer le trade en cours
         if current_trade is not None:
             exit_trade = False
             exit_reason = ""
             exit_price = row['CLOSE']
-            
+
             # Condition de sortie a) - fermeture côté opposé
             if (current_trade['direction'] == 'BUY' and row['CLOSE'] < current_trade['or_low']):
                 exit_reason = 'OPPOSITE_CLOSE'
@@ -194,7 +191,7 @@ def backtest_strategy(df):
             elif (current_trade['direction'] == 'SELL' and row['CLOSE'] > current_trade['or_high']):
                 exit_reason = 'OPPOSITE_CLOSE'
                 exit_trade = True
-            
+
             # Condition de sortie b) - target profit 1.5x OR
             elif (current_trade['direction'] == 'BUY' and row['HIGH'] >= current_trade['target_price']):
                 exit_reason = 'TARGET_PROFIT'
@@ -204,12 +201,12 @@ def backtest_strategy(df):
                 exit_reason = 'TARGET_PROFIT'
                 exit_price = current_trade['target_price']
                 exit_trade = True
-            
+
             # Condition de sortie c) - fermeture de journée
             elif time_est >= DAY_CLOSE:
                 exit_reason = 'END_OF_DAY'
                 exit_trade = True
-            
+
             if exit_trade:
                 pnl = calculate_pnl(current_trade, exit_price)
                 trade_result = {
@@ -224,7 +221,7 @@ def backtest_strategy(df):
                 pnl_color = "🟢" if pnl > 0 else "🔴"
                 print(f"{pnl_color} Trade Closed - Reason: {exit_reason}, PnL: ${pnl:+.2f}")
                 current_trade = None
-    
+
     return pd.DataFrame(trades)
 
 # Exécuter le backtest
@@ -236,7 +233,7 @@ def create_comprehensive_dashboard(results, df):
     if len(results) == 0:
         print("❌ Aucun trade à afficher")
         return
-    
+
     # Préparer les données pour les graphiques
     results = results.sort_values('exit_date')
     results['pnl_cumulative'] = results['pnl'].cumsum()
@@ -245,7 +242,7 @@ def create_comprehensive_dashboard(results, df):
     results['cumulative_return'] = (results['pnl_cumulative'] / ACCOUNT_SIZE) * 100
     results['trade_number'] = range(1, len(results) + 1)
     results['is_winning'] = results['pnl'] > 0
-    
+
     # Calcul des métriques de performance
     total_trades = len(results)
     winning_trades = len(results[results['pnl'] > 0])
@@ -257,46 +254,46 @@ def create_comprehensive_dashboard(results, df):
     avg_return = results['return_percent'].mean()
     max_drawdown = (results['pnl_cumulative'] - results['pnl_cumulative'].expanding().max()).min()
     max_drawdown_percent = (max_drawdown / ACCOUNT_SIZE) * 100
-    
+
     # Calcul du Profit Factor
     gains = results[results['pnl'] > 0]['pnl'].sum()
     pertes = -results[results['pnl'] < 0]['pnl'].sum()
     profit_factor = gains / pertes if pertes > 0 else float('inf')
-    
+
     print(f"\n📊 CRÉATION DES GRAPHIQUES...")
-    
-    # Créer une seule grande figure avec 6 sous-graphiques (2x3)
-    fig = plt.figure(figsize=(20, 16))
-    
-    # GRAPHIQUE 1: Équité et PnL Cumulé (en haut à gauche)
-    ax1 = plt.subplot(2, 3, 1)
+
+    # Créer une seule grande figure avec 8 sous-graphiques (2x4)
+    fig = plt.figure(figsize=(24, 14))
+
+    # GRAPHIQUE 1: Équité et PnL Cumulé
+    ax1 = plt.subplot(2, 4, 1)
     ax1.plot(results['exit_date'], results['equity'], linewidth=2, color='green', label='Équité')
     ax1.plot(results['exit_date'], results['pnl_cumulative'] + ACCOUNT_SIZE, linewidth=2, color='blue', label='PnL Cumulé', alpha=0.7)
     ax1.axhline(y=ACCOUNT_SIZE, color='red', linestyle='--', label='Capital Initial')
-    ax1.set_title('Évolution de l\'Équité', fontsize=14, fontweight='bold')
+    ax1.set_title('Évolution de l\'Équité', fontsize=13, fontweight='bold')
     ax1.set_xlabel('Date')
     ax1.set_ylabel('Valeur ($)')
     ax1.legend()
     ax1.grid(True, alpha=0.3)
     plt.setp(ax1.xaxis.get_majorticklabels(), rotation=45)
-    
-    # GRAPHIQUE 2: Distribution des PnL (en haut au milieu)
-    ax2 = plt.subplot(2, 3, 2)
+
+    # GRAPHIQUE 2: Distribution des PnL
+    ax2 = plt.subplot(2, 4, 2)
     ax2.hist(results['pnl'], bins=20, alpha=0.7, color='green', edgecolor='black')
     ax2.axvline(x=0, color='red', linestyle='--', linewidth=2)
     ax2.axvline(x=avg_pnl, color='blue', linestyle='--', linewidth=2, label=f'Moyenne: ${avg_pnl:.2f}')
-    ax2.set_title('Distribution des PnL par Trade', fontsize=14, fontweight='bold')
+    ax2.set_title('Distribution des PnL par Trade', fontsize=13, fontweight='bold')
     ax2.set_xlabel('PnL ($)')
     ax2.set_ylabel('Nombre de Trades')
     ax2.legend()
     ax2.grid(True, alpha=0.3)
-    
-    # GRAPHIQUE 3: Performance par type de sortie (en haut à droite)
-    ax3 = plt.subplot(2, 3, 3)
+
+    # GRAPHIQUE 3: Performance par type de sortie
+    ax3 = plt.subplot(2, 4, 3)
     exit_pnl = results.groupby('exit_reason')['pnl'].sum()
     colors = ['green' if x > 0 else 'red' for x in exit_pnl]
     bars = ax3.bar(exit_pnl.index, exit_pnl.values, color=colors, alpha=0.7)
-    ax3.set_title('PnL par Raison de Sortie', fontsize=14, fontweight='bold')
+    ax3.set_title('PnL par Raison de Sortie', fontsize=13, fontweight='bold')
     ax3.set_xlabel('Raison de Sortie')
     ax3.set_ylabel('PnL Total ($)')
     ax3.grid(True, alpha=0.3)
@@ -307,31 +304,31 @@ def create_comprehensive_dashboard(results, df):
                 f'${height:+.2f}',
                 ha='center', va='bottom', fontweight='bold')
     plt.setp(ax3.xaxis.get_majorticklabels(), rotation=45)
-    
-    # GRAPHIQUE 4: Drawdown (en bas à gauche)
-    ax4 = plt.subplot(2, 3, 4)
+
+    # GRAPHIQUE 4: Drawdown
+    ax4 = plt.subplot(2, 4, 4)
     rolling_max = results['equity'].expanding().max()
     drawdown = (results['equity'] - rolling_max)
     ax4.fill_between(results['exit_date'], drawdown, 0, alpha=0.7, color='red')
-    ax4.set_title('Drawdown - Pire Perte Temporaire', fontsize=14, fontweight='bold')
+    ax4.set_title('Drawdown - Pire Perte Temporaire', fontsize=13, fontweight='bold')
     ax4.set_xlabel('Date')
     ax4.set_ylabel('Drawdown ($)')
     ax4.grid(True, alpha=0.3)
     # Ajouter une annotation pour le drawdown maximum
     max_dd_date = results.loc[drawdown.idxmin(), 'exit_date']
-    ax4.annotate(f'Max Drawdown: ${max_drawdown:.2f}', 
-                xy=(max_dd_date, max_drawdown), 
+    ax4.annotate(f'Max Drawdown: ${max_drawdown:.2f}',
+                xy=(max_dd_date, max_drawdown),
                 xytext=(max_dd_date, max_drawdown/2),
                 arrowprops=dict(arrowstyle='->', color='black'),
-                fontsize=12, fontweight='bold')
+                fontsize=11, fontweight='bold')
     plt.setp(ax4.xaxis.get_majorticklabels(), rotation=45)
-    
-    # GRAPHIQUE 5: Performance par direction (en bas au milieu)
-    ax5 = plt.subplot(2, 3, 5)
+
+    # GRAPHIQUE 5: Performance par direction
+    ax5 = plt.subplot(2, 4, 5)
     direction_pnl = results.groupby('direction')['pnl'].sum()
     colors_dir = ['green' if x > 0 else 'red' for x in direction_pnl]
     bars_dir = ax5.bar(direction_pnl.index, direction_pnl.values, color=colors_dir, alpha=0.7)
-    ax5.set_title('PnL par Direction de Trade', fontsize=14, fontweight='bold')
+    ax5.set_title('PnL par Direction de Trade', fontsize=13, fontweight='bold')
     ax5.set_xlabel('Direction')
     ax5.set_ylabel('PnL Total ($)')
     ax5.grid(True, alpha=0.3)
@@ -341,37 +338,62 @@ def create_comprehensive_dashboard(results, df):
         ax5.text(bar.get_x() + bar.get_width()/2., height,
                 f'${height:+.2f}',
                 ha='center', va='bottom', fontweight='bold')
-    
-    # GRAPHIQUE 6: Trades gagnants vs perdants (en bas à droite)
-    ax6 = plt.subplot(2, 3, 6)
+
+    # GRAPHIQUE 6: Trades gagnants vs perdants
+    ax6 = plt.subplot(2, 4, 6)
     labels = ['Gagnants', 'Perdants']
     sizes = [winning_trades, losing_trades]
     colors_pie = ['lightgreen', 'lightcoral']
     wedges, texts, autotexts = ax6.pie(sizes, labels=labels, colors=colors_pie, autopct='%1.1f%%', startangle=90)
-    ax6.set_title('Répartition Trades Gagnants/Perdants', fontsize=14, fontweight='bold')
+    ax6.set_title('Répartition Trades Gagnants/Perdants', fontsize=13, fontweight='bold')
     # Rendre les pourcentages plus visibles
     for autotext in autotexts:
         autotext.set_color('white')
         autotext.set_fontweight('bold')
-    
+
+    # GRAPHIQUE 7: PnL moyen par score de confluence
+    ax7 = plt.subplot(2, 4, 7)
+    if 'confluence_score' in results.columns:
+        confluence_pnl = results.groupby('confluence_score')['pnl'].mean()
+        colors_conf = ['green' if x > 0 else 'red' for x in confluence_pnl]
+        ax7.bar(confluence_pnl.index.astype(str), confluence_pnl.values, color=colors_conf, alpha=0.7)
+    ax7.set_title('PnL Moyen par Score de Confluence', fontsize=13, fontweight='bold')
+    ax7.set_xlabel('Score de Confluence')
+    ax7.set_ylabel('PnL Moyen ($)')
+    ax7.grid(True, alpha=0.3)
+
+    # GRAPHIQUE 8: Taux de réussite par score de confluence
+    ax8 = plt.subplot(2, 4, 8)
+    if 'confluence_score' in results.columns:
+        confluence_wr = results.groupby('confluence_score')['is_winning'].mean() * 100
+        ax8.bar(confluence_wr.index.astype(str), confluence_wr.values, color='steelblue', alpha=0.7)
+        ax8.axhline(y=50, color='red', linestyle='--', alpha=0.5)
+    ax8.set_title('Taux de Réussite par Score de Confluence', fontsize=13, fontweight='bold')
+    ax8.set_xlabel('Score de Confluence')
+    ax8.set_ylabel('Taux de Réussite (%)')
+    ax8.grid(True, alpha=0.3)
+
     # Ajuster l'espacement entre les sous-graphiques
     plt.tight_layout()
-    
+
     # Afficher tous les graphiques en une seule fenêtre
     plt.show()
-    
+
     # Affichage des métriques détaillées
     print("=" * 80)
-    print("📊 TABLEAU DE BORD - M5 OPENING RANGE BREAK")
+    print("📊 TABLEAU DE BORD - M5 OPENING RANGE BREAK + FILTRE MULTI-INDICATEURS")
     print("=" * 80)
-    
+
     # Configuration
     print(f"\n⚙️ CONFIGURATION:")
     print(f"   • Capital Initial: ${ACCOUNT_SIZE:,.2f}")
     print(f"   • Risque par Trade: {RISK_PERCENT*100}%")
     print(f"   • Risk/Reward: 1:{RISK_REWARD_RATIO}")
     print(f"   • Commission par Trade: ${COMMISSION_PER_TRADE}")
-    
+    active_indicators = [name for name, enabled in INDICATORS_ENABLED.items() if enabled]
+    print(f"   • Indicateurs actifs ({len(active_indicators)}): {', '.join(active_indicators)}")
+    print(f"   • Score de confluence minimum: {MIN_CONFLUENCE_SCORE}/{len(active_indicators)}")
+
     # Métriques principales
     print(f"\n📈 MÉTRIQUES DE PERFORMANCE:")
     print(f"   • Total Trades: {total_trades}")
@@ -383,32 +405,43 @@ def create_comprehensive_dashboard(results, df):
     print(f"   • Plus Grosse Perte: ${results['pnl'].min():.2f}")
     print(f"   • Drawdown Maximum: ${max_drawdown:+.2f} ({max_drawdown_percent:+.2f}%)")
     print(f"   • Profit Factor: {profit_factor:.2f}")
-    
+
     # Équité finale
     final_equity = ACCOUNT_SIZE + total_pnl
     print(f"   • Équité Finale: ${final_equity:,.2f}")
-    
+
     # Analyse détaillée
     print(f"\n📊 ANALYSE DÉTAILLÉE:")
     avg_win = results[results['pnl'] > 0]['pnl'].mean()
     avg_loss = results[results['pnl'] < 0]['pnl'].mean()
     print(f"   • Trades Gagnants: {winning_trades} (moyenne: ${avg_win:+.2f})")
     print(f"   • Trades Perdants: {losing_trades} (moyenne: ${avg_loss:+.2f})")
-    
+
     # Performance par raison de sortie
     print(f"\n🔚 PERFORMANCE PAR RAISON DE SORTIE:")
     exit_stats = results.groupby('exit_reason').agg({
         'pnl': ['count', 'sum', 'mean']
     }).round(2)
     print(exit_stats)
-    
+
     # Performance par direction
     print(f"\n📈 PERFORMANCE PAR DIRECTION:")
     direction_stats = results.groupby('direction').agg({
         'pnl': ['count', 'sum', 'mean']
     }).round(2)
     print(direction_stats)
-    
+
+    # Performance par score de confluence
+    if 'confluence_score' in results.columns:
+        print(f"\n🎯 PERFORMANCE PAR SCORE DE CONFLUENCE:")
+        confluence_stats = results.groupby('confluence_score').agg(
+            trades=('pnl', 'count'),
+            win_rate=('is_winning', 'mean'),
+            pnl_total=('pnl', 'sum'),
+            pnl_moyen=('pnl', 'mean'),
+        ).round(2)
+        print(confluence_stats)
+
     # Statistiques des OR
     print(f"\n📏 STATISTIQUES OPENING RANGE:")
     print(f"   • Taille moyenne OR: {results['or_size'].mean():.4f}")
@@ -420,15 +453,16 @@ def create_comprehensive_dashboard(results, df):
 if len(results) > 0:
     print(f"\n✅ Backtest terminé avec {len(results)} trades générés")
     create_comprehensive_dashboard(results, df)
-    
+
     # Sauvegarder les résultats
     results.to_csv('resultats_opening_range.csv', index=False)
     print(f"\n💾 Résultats sauvegardés dans 'resultats_opening_range.csv'")
-    
+
 else:
     print("❌ Aucun trade généré avec les paramètres actuels")
     print(f"\n📅 Période des données: {df['DATETIME'].min()} à {df['DATETIME'].max()}")
     print(f"📊 Nombre total de bougies: {len(df)}")
     print(f"💰 Plage de prix: {df['LOW'].min():.2f} - {df['HIGH'].max():.2f}")
+    print(f"💡 Astuce: essayez de réduire MIN_CONFLUENCE_SCORE (actuellement {MIN_CONFLUENCE_SCORE}) si aucun trade n'est généré")
 
-print("\n🎯 Stratégie M5 Opening Range Break terminée!")
+print("\n🎯 Stratégie M5 Opening Range Break + Confluence Multi-Indicateurs terminée!")
